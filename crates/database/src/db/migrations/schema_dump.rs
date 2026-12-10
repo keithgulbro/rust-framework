@@ -347,8 +347,9 @@ impl Client {
         }
     }
 
-    /// `pg_dump`, `psql`, and `pg_restore` take the password from `PGPASSWORD` and the TLS mode
-    /// from `PGSSLMODE`.
+    /// `pg_dump`, `psql`, and `pg_restore` take the password from `PGPASSWORD`, and the TLS mode
+    /// and certificates from `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, and `PGSSLKEY`. Without a
+    /// root certificate, `verify-full` trusts the system's roots, as the connection itself does.
     #[cfg(feature = "database-postgres")]
     fn postgres(connection: &Connection) -> Result<Self> {
         let options = match DriverOptions::resolve(&connection.writer_source(), Path::new(""), None)? {
@@ -372,6 +373,17 @@ impl Client {
             SslMode::VerifyFull => "verify-full",
         };
         env.push(("PGSSLMODE", OsString::from(ssl_mode)));
+        match (&options.ssl_root_cert, options.ssl_mode) {
+            (Some(root), SslMode::VerifyCa | SslMode::VerifyFull) => env.push(("PGSSLROOTCERT", root.into())),
+            (None, SslMode::VerifyFull) => env.push(("PGSSLROOTCERT", OsString::from("system"))),
+            _ => {}
+        }
+        if let Some(cert) = &options.ssl_client_cert {
+            env.push(("PGSSLCERT", cert.into()));
+        }
+        if let Some(key) = &options.ssl_client_key {
+            env.push(("PGSSLKEY", key.into()));
+        }
         let database = options
             .database
             .as_deref()
@@ -557,5 +569,71 @@ fn package(program: &str) -> (&'static str, &'static str) {
         "pg_dump" | "psql" | "pg_restore" => ("PostgreSQL's client", "postgresql-client"),
         "mysqldump" | "mysql" => ("MySQL's client", "mysql-client"),
         _ => ("SQLite's command-line shell", "sqlite3"),
+    }
+}
+
+#[cfg(all(test, feature = "database-postgres"))]
+mod tests {
+    use super::*;
+    use crate::config::database::{ConnectionConfig, Database};
+    use crate::db::DatabaseManager;
+
+    fn postgres_env(url: &str) -> Vec<(&'static str, String)> {
+        let manager = DatabaseManager::new(&Database::default(), "");
+        let connection = manager.connect(ConnectionConfig::new(url)).unwrap();
+        Client::postgres(&connection)
+            .unwrap()
+            .env
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("PGSSL"))
+            .map(|(name, value)| (name, value.into_string().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn postgres_clients_use_the_connections_certificates() {
+        assert_eq!(
+            postgres_env(
+                "postgres://app@db/app?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem&sslcert=/etc/ssl/app.crt&sslkey=/etc/ssl/app.key"
+            ),
+            [
+                ("PGSSLMODE", "verify-full".to_owned()),
+                ("PGSSLROOTCERT", "/etc/ssl/ca.pem".to_owned()),
+                ("PGSSLCERT", "/etc/ssl/app.crt".to_owned()),
+                ("PGSSLKEY", "/etc/ssl/app.key".to_owned()),
+            ]
+        );
+        assert_eq!(
+            postgres_env("postgres://app@db/app?sslmode=verify-ca&sslrootcert=/etc/ssl/ca.pem"),
+            [
+                ("PGSSLMODE", "verify-ca".to_owned()),
+                ("PGSSLROOTCERT", "/etc/ssl/ca.pem".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn postgres_clients_trust_the_system_roots_when_the_connection_does() {
+        for url in [
+            "postgres://app@db/app?sslrootcert=system",
+            "postgres://app@db/app?sslmode=verify-full",
+        ] {
+            assert_eq!(
+                postgres_env(url),
+                [
+                    ("PGSSLMODE", "verify-full".to_owned()),
+                    ("PGSSLROOTCERT", "system".to_owned()),
+                ],
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_clients_only_check_a_root_certificate_when_the_connection_does() {
+        assert_eq!(
+            postgres_env("postgres://app@db/app?sslmode=require&sslrootcert=/etc/ssl/ca.pem"),
+            [("PGSSLMODE", "require".to_owned())]
+        );
     }
 }
