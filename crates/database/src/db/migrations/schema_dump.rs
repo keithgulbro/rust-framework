@@ -12,7 +12,7 @@ use tokio::io::AsyncWriteExt as _;
 
 use crate::Result;
 #[cfg(feature = "database-postgres")]
-use crate::config::database::SslMode;
+use crate::config::database::{PostgresOptions, SslMode};
 #[cfg(feature = "database-sqlite")]
 use crate::db::AssertSqlSafe;
 use crate::db::driver::DriverOptions;
@@ -347,9 +347,8 @@ impl Client {
         }
     }
 
-    /// `pg_dump`, `psql`, and `pg_restore` take the password from `PGPASSWORD`, and the TLS mode
-    /// and certificates from `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, and `PGSSLKEY`. Without a
-    /// root certificate, `verify-full` trusts the system's roots, as the connection itself does.
+    /// `pg_dump`, `psql`, and `pg_restore` take the password from `PGPASSWORD`, the TLS mode from
+    /// `PGSSLMODE`, and the root certificate from `PGSSLROOTCERT`.
     #[cfg(feature = "database-postgres")]
     fn postgres(connection: &Connection) -> Result<Self> {
         let options = match DriverOptions::resolve(&connection.writer_source(), Path::new(""), None)? {
@@ -373,16 +372,8 @@ impl Client {
             SslMode::VerifyFull => "verify-full",
         };
         env.push(("PGSSLMODE", OsString::from(ssl_mode)));
-        match (&options.ssl_root_cert, options.ssl_mode) {
-            (Some(root), SslMode::VerifyCa | SslMode::VerifyFull) => env.push(("PGSSLROOTCERT", root.into())),
-            (None, SslMode::VerifyFull) => env.push(("PGSSLROOTCERT", OsString::from("system"))),
-            _ => {}
-        }
-        if let Some(cert) = &options.ssl_client_cert {
-            env.push(("PGSSLCERT", cert.into()));
-        }
-        if let Some(key) = &options.ssl_client_key {
-            env.push(("PGSSLKEY", key.into()));
+        if let Some(root) = root_cert(&options, client_has_root_cert()) {
+            env.push(("PGSSLROOTCERT", root));
         }
         let database = options
             .database
@@ -563,6 +554,34 @@ fn failed(program: &str, stderr: &str) -> crate::Error {
     crate::error::fail(format!("`{program}` failed: {stderr}"))
 }
 
+/// The root certificate for the PostgreSQL clients to verify the server with: the connection's,
+/// when the connection verifies the server. `verify-full` without one trusts the system's roots, as
+/// the connection does, unless the client has a root certificate of its own.
+#[cfg(feature = "database-postgres")]
+fn root_cert(options: &PostgresOptions, client_has_root_cert: bool) -> Option<OsString> {
+    match (&options.ssl_root_cert, options.ssl_mode) {
+        (Some(root), SslMode::VerifyCa | SslMode::VerifyFull) => Some(root.into()),
+        (None, SslMode::VerifyFull) if !client_has_root_cert => Some(OsString::from("system")),
+        _ => None,
+    }
+}
+
+/// Whether libpq finds a root certificate without one from the connection: `PGSSLROOTCERT` is set,
+/// or its default `root.crt` exists.
+#[cfg(feature = "database-postgres")]
+fn client_has_root_cert() -> bool {
+    if std::env::var_os("PGSSLROOTCERT").is_some_and(|root| !root.is_empty()) {
+        return true;
+    }
+    let default = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|data| PathBuf::from(data).join("postgresql").join("root.crt"))
+    } else {
+        std::env::home_dir().map(|home| home.join(".postgresql").join("root.crt"))
+    };
+
+    default.is_some_and(|root| root.exists())
+}
+
 /// The client a program belongs to, and a package that installs it.
 fn package(program: &str) -> (&'static str, &'static str) {
     match program {
@@ -578,38 +597,25 @@ mod tests {
     use crate::config::database::{ConnectionConfig, Database};
     use crate::db::DatabaseManager;
 
-    fn postgres_env(url: &str) -> Vec<(&'static str, String)> {
+    fn root(url: &str, client_has_root_cert: bool) -> Option<String> {
         let manager = DatabaseManager::new(&Database::default(), "");
         let connection = manager.connect(ConnectionConfig::new(url)).unwrap();
-        Client::postgres(&connection)
-            .unwrap()
-            .env
-            .into_iter()
-            .filter(|(name, _)| name.starts_with("PGSSL"))
-            .map(|(name, value)| (name, value.into_string().unwrap()))
-            .collect()
+        let DriverOptions::Postgres(options) =
+            DriverOptions::resolve(&connection.writer_source(), Path::new(""), None).unwrap()
+        else {
+            unreachable!("the URL is a PostgreSQL URL")
+        };
+
+        root_cert(&options, client_has_root_cert).map(|root| root.into_string().unwrap())
     }
 
     #[test]
-    fn postgres_clients_use_the_connections_certificates() {
-        assert_eq!(
-            postgres_env(
-                "postgres://app@db/app?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem&sslcert=/etc/ssl/app.crt&sslkey=/etc/ssl/app.key"
-            ),
-            [
-                ("PGSSLMODE", "verify-full".to_owned()),
-                ("PGSSLROOTCERT", "/etc/ssl/ca.pem".to_owned()),
-                ("PGSSLCERT", "/etc/ssl/app.crt".to_owned()),
-                ("PGSSLKEY", "/etc/ssl/app.key".to_owned()),
-            ]
-        );
-        assert_eq!(
-            postgres_env("postgres://app@db/app?sslmode=verify-ca&sslrootcert=/etc/ssl/ca.pem"),
-            [
-                ("PGSSLMODE", "verify-ca".to_owned()),
-                ("PGSSLROOTCERT", "/etc/ssl/ca.pem".to_owned()),
-            ]
-        );
+    fn postgres_clients_verify_the_server_with_the_connections_root_certificate() {
+        for mode in ["verify-full", "verify-ca"] {
+            let url = format!("postgres://app@db/app?sslmode={mode}&sslrootcert=/etc/ssl/ca.pem");
+            assert_eq!(root(&url, false).as_deref(), Some("/etc/ssl/ca.pem"), "{mode}");
+            assert_eq!(root(&url, true).as_deref(), Some("/etc/ssl/ca.pem"), "{mode}");
+        }
     }
 
     #[test]
@@ -618,22 +624,19 @@ mod tests {
             "postgres://app@db/app?sslrootcert=system",
             "postgres://app@db/app?sslmode=verify-full",
         ] {
-            assert_eq!(
-                postgres_env(url),
-                [
-                    ("PGSSLMODE", "verify-full".to_owned()),
-                    ("PGSSLROOTCERT", "system".to_owned()),
-                ],
-                "{url}"
-            );
+            assert_eq!(root(url, false).as_deref(), Some("system"), "{url}");
+            assert_eq!(root(url, true), None, "{url}");
         }
     }
 
     #[test]
-    fn postgres_clients_only_check_a_root_certificate_when_the_connection_does() {
-        assert_eq!(
-            postgres_env("postgres://app@db/app?sslmode=require&sslrootcert=/etc/ssl/ca.pem"),
-            [("PGSSLMODE", "require".to_owned())]
-        );
+    fn postgres_clients_only_get_a_root_certificate_when_the_connection_verifies_the_server() {
+        for url in [
+            "postgres://app@db/app",
+            "postgres://app@db/app?sslmode=require&sslrootcert=/etc/ssl/ca.pem",
+            "postgres://app@db/app?sslmode=verify-ca",
+        ] {
+            assert_eq!(root(url, false), None, "{url}");
+        }
     }
 }
