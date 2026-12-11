@@ -437,7 +437,7 @@ pub async fn show(Params((account, user)): Params<(String, u64)>) -> String {
 Routes with a domain take precedence over routes without one. Among routes with a domain, the first one registered wins, so register specific hosts before patterns like `{account}.example.com`.
 
 > [!WARNING]
-> In production, Laravel only answers requests for the host in your `APP_URL` and its subdomains. If a domain route uses another domain (for example, `example.org` when your `APP_URL` is `https://example.com`), add that domain to your [trusted hosts](middleware.md#trusting-hosts). Otherwise, Laravel rejects its requests with a `400`.
+> In production, Laravel only answers requests for the host in your `APP_URL` and its subdomains. If a domain route uses another domain (for example, `example.org` when your `APP_URL` is `https://example.com`), add that domain to your [trusted hosts](middleware.md#trusting-hosts). Otherwise, Laravel rejects its requests with a `400`. On Laravel Cloud, a domain that Cloud routes to your application is already trusted, unless you list hosts yourself.
 
 When you link to a route on one of these domains, pass the domain's parameters first, then the path's:
 

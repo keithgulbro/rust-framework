@@ -329,6 +329,8 @@ If your application also serves other hosts, list them. The list replaces the de
 })
 ```
 
+On [Laravel Cloud](https://laravel.com/cloud), Laravel also answers requests for every domain Cloud routes to your application, such as a custom domain beside the one in your `APP_URL`, since Cloud routes only your environment's own domains to it. A request with an `X-Forwarded-Host` header still gets the `APP_URL` check, because visitors can set that header. If you list hosts yourself, Laravel trusts only those, on Cloud too.
+
 <a name="security-headers"></a>
 ### Security headers
 
